@@ -3,6 +3,8 @@
 #import <objc/message.h>
 #import "RuntimeHook.h"
 #import "TopInsetMath.h"
+#import "WCDTabBarSettings.h"
+#import "WCDNativeTabBar.h"
 #include <stdlib.h>
 
 static const NSInteger WCDFauxGlassTag = 0x57434447; // 'WCDG'
@@ -52,6 +54,9 @@ static IMP WCDOriginalRightTopMenuDidMove;
 static Class WCDTabBarClass;
 static IMP WCDOriginalTabBarLayout;
 static IMP WCDOriginalTabBarSetSelectedItem;
+static IMP WCDOriginalLegacySelectedIndex;
+static IMP WCDOriginalLegacySelectIndex;
+static IMP WCDOriginalLegacyItemLayout;
 static const NSInteger WCDTabSelectedPillTag = 0x57435450; // 'WCTP'
 
 // Third-party chat input button layout
@@ -532,6 +537,117 @@ static void WCDHookRightTopMenuDidMove(id self, SEL selector) {
 
 #pragma mark - Floating Glass Tab Bar (iOS < 26)
 
+static char WCDLegacyLabelKey;
+static char WCDLegacyIconKey;
+static char WCDLegacyHiddenKey;
+
+static id WCDObjectProperty(id object, const char *name);
+
+static BOOL WCDLegacyHideDiscover(void) {
+    return WCDOriginalLegacySelectedIndex && WCDOriginalLegacySelectIndex && WCDTabBarHideDiscover();
+}
+
+static UITabBarController *WCDLegacyOwner(UITabBar *bar) {
+    Class main = NSClassFromString(@"MainTabBarViewController");
+    for (UIResponder *cursor = bar.nextResponder; cursor; cursor = cursor.nextResponder) {
+        if (main && [cursor isKindOfClass:main] && [cursor isKindOfClass:UITabBarController.class]) {
+            return (UITabBarController *)cursor;
+        }
+    }
+    return nil;
+}
+
+static NSArray<UIView *> *WCDLegacyItems(UITabBar *bar) {
+    SEL selector = sel_registerName("tabBarItemViews");
+    if (bar.items.count != 4 || !WCDLegacyOwner(bar) ||
+        !WCDMethodMatches(class_getInstanceMethod(bar.class, selector), @encode(id), 2, NULL)) return nil;
+    id items = ((id (*)(id, SEL))objc_msgSend)(bar, selector);
+    if (![items isKindOfClass:NSArray.class] || [items count] != 4) return nil;
+    Class itemClass = NSClassFromString(@"MMTabBarItemView");
+    for (id item in items) {
+        if (!itemClass || ![item isKindOfClass:itemClass] ||
+            ![(UIView *)item isDescendantOfView:bar]) return nil;
+    }
+    return items;
+}
+
+static void WCDRestoreLegacyContent(UIView *item) {
+    for (UIView *child in item.subviews) {
+        NSDictionary *saved = objc_getAssociatedObject(child, &WCDLegacyLabelKey);
+        if (saved && [child isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)child;
+            if ([label.text isEqualToString:saved[@"applied"]]) label.text = saved[@"text"];
+            label.hidden = [saved[@"hidden"] boolValue];
+            objc_setAssociatedObject(child, &WCDLegacyLabelKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSValue *center = objc_getAssociatedObject(child, &WCDLegacyIconKey);
+        if (center) {
+            child.center = center.CGPointValue;
+            objc_setAssociatedObject(child, &WCDLegacyIconKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+static void WCDApplyLegacyContent(UIView *item, UITabBar *bar, NSUInteger index) {
+    NSString *title = WCDTabBarTitle(index);
+    BOOL hideTitles = WCDTabBarHideTitles();
+    UILabel *titleLabel = WCDObjectProperty(item, "textLabel");
+    if ([titleLabel isKindOfClass:UILabel.class] && (hideTitles || title.length)) {
+        objc_setAssociatedObject(titleLabel, &WCDLegacyLabelKey,
+            @{@"text": titleLabel.text ?: @"", @"hidden": @(titleLabel.hidden),
+              @"applied": title.length ? title : (titleLabel.text ?: @"")},
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (title.length) titleLabel.text = title;
+        if (hideTitles) titleLabel.hidden = YES;
+    }
+    if (!hideTitles) return;
+    UIView *image = WCDObjectProperty(item, "imageView");
+    UIView *customIcon = WCDObjectProperty(item, "customIconView");
+    for (UIView *child in item.subviews) {
+        if (child != image && child != customIcon) continue;
+        objc_setAssociatedObject(child, &WCDLegacyIconKey, [NSValue valueWithCGPoint:child.center],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CGPoint center = child.center;
+        center.y = [bar convertPoint:CGPointMake(0, 26) toView:item].y;
+        child.center = center;
+    }
+}
+
+static void WCDHookLegacyItemLayout(id self, SEL selector) {
+    UIView *item = self;
+    WCDRestoreLegacyContent(item);
+    ((void (*)(id, SEL))WCDOriginalLegacyItemLayout)(self, selector);
+    if (![item.superview isKindOfClass:UITabBar.class]) return;
+    UITabBar *bar = (UITabBar *)item.superview;
+    NSArray *items = WCDLegacyItems(bar);
+    NSUInteger index = [items indexOfObjectIdenticalTo:item];
+    if (items && index != NSNotFound) WCDApplyLegacyContent(item, bar, index);
+}
+
+static void WCDSetLegacyDiscoverHidden(UIView *view, BOOL hidden) {
+    NSNumber *saved = objc_getAssociatedObject(view, &WCDLegacyHiddenKey);
+    if (hidden) {
+        if (!saved) objc_setAssociatedObject(view, &WCDLegacyHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.hidden = YES;
+    } else if (saved) {
+        view.hidden = saved.boolValue;
+        objc_setAssociatedObject(view, &WCDLegacyHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void WCDHookLegacySelectedIndex(id self, SEL selector, NSUInteger index) {
+    UITabBarController *owner = self;
+    UITabBar *bar = WCDObjectProperty(owner, "customTabBar");
+    if (![bar isKindOfClass:UITabBar.class]) bar = owner.tabBar;
+    if (index == 2 && WCDLegacyHideDiscover() && WCDLegacyItems(bar)) index = 0;
+    ((void (*)(id, SEL, NSUInteger))WCDOriginalLegacySelectedIndex)(self, selector, index);
+}
+
+static void WCDHookLegacySelectIndex(id self, SEL selector, NSInteger index) {
+    if (index == 2 && WCDLegacyHideDiscover() && WCDLegacyItems(self)) index = 0;
+    ((void (*)(id, SEL, NSInteger))WCDOriginalLegacySelectIndex)(self, selector, index);
+}
+
 static void WCDEnhanceTabBar(UITabBar *tabBar) {
     if (![tabBar isKindOfClass:UITabBar.class] || tabBar.hidden) return;
     CGRect bounds = tabBar.bounds;
@@ -556,7 +672,9 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     if (!glass) return;
 
     NSArray<UITabBarItem *> *items = tabBar.items;
-    NSUInteger count = items.count;
+    NSArray<UIView *> *legacyItems = WCDLegacyItems(tabBar);
+    BOOL hideDiscover = legacyItems && WCDLegacyHideDiscover();
+    NSUInteger count = items.count - (hideDiscover ? 1 : 0);
     CGFloat pad = 4.0;
     if (count > 0) {
         CGFloat innerX = insetX + pad;
@@ -565,7 +683,7 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
         NSMutableArray<UIView *> *customItems = [NSMutableArray array];
         NSMutableArray<UIView *> *sysButtons = [NSMutableArray array];
         for (UIView *sub in tabBar.subviews) {
-            if (sub.hidden) continue;
+            if (sub.hidden && !objc_getAssociatedObject(sub, &WCDLegacyHiddenKey)) continue;
             NSString *cls = NSStringFromClass(sub.class);
             if ([cls isEqualToString:@"MMTabBarItemView"]) {
                 [customItems addObject:sub];
@@ -580,16 +698,24 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
         };
         [customItems sortUsingComparator:byX];
         [sysButtons sortUsingComparator:byX];
+        if (legacyItems) {
+            [customItems setArray:legacyItems];
+        }
 
-        for (NSUInteger idx = 0; idx < customItems.count && idx < count; idx++) {
+        NSUInteger visibleIndex = 0;
+        for (NSUInteger idx = 0; idx < customItems.count && idx < items.count; idx++) {
             UIView *itemView = customItems[idx];
-            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, 0.0, slotW, bounds.size.height);
+            WCDSetLegacyDiscoverHidden(itemView, hideDiscover && idx == 2);
+            if (hideDiscover && idx == 2) continue;
+            CGRect f = CGRectMake(innerX + slotW * (CGFloat)visibleIndex++, 0.0, slotW, bounds.size.height);
             if (!CGRectEqualToRect(itemView.frame, f)) {
                 itemView.frame = f;
             }
+            WCDRestoreLegacyContent(itemView);
+            UILabel *titleLabel = WCDObjectProperty(itemView, "textLabel");
             for (UIView *child in itemView.subviews) {
                 NSString *cCls = NSStringFromClass(child.class);
-                if ([child isKindOfClass:UILabel.class]) {
+                if ([child isKindOfClass:UILabel.class] && (!legacyItems || child == titleLabel)) {
                     CGRect lf = child.frame;
                     lf.origin.x = 0.0;
                     lf.size.width = slotW;
@@ -600,10 +726,14 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
                     if (!CGRectEqualToRect(child.frame, imf)) child.frame = imf;
                 }
             }
+            if (legacyItems) WCDApplyLegacyContent(itemView, tabBar, idx);
         }
-        for (NSUInteger idx = 0; idx < sysButtons.count && idx < count; idx++) {
+        visibleIndex = 0;
+        for (NSUInteger idx = 0; idx < sysButtons.count && idx < items.count; idx++) {
             UIView *btn = sysButtons[idx];
-            CGRect f = CGRectMake(innerX + slotW * (CGFloat)idx, 0.0, slotW, bounds.size.height);
+            WCDSetLegacyDiscoverHidden(btn, hideDiscover && idx == 2);
+            if (hideDiscover && idx == 2) continue;
+            CGRect f = CGRectMake(innerX + slotW * (CGFloat)visibleIndex++, 0.0, slotW, bounds.size.height);
             if (!CGRectEqualToRect(btn.frame, f)) {
                 btn.frame = f;
             }
@@ -611,6 +741,15 @@ static void WCDEnhanceTabBar(UITabBar *tabBar) {
     }
 
     NSUInteger selectedIdx = (tabBar.selectedItem && count > 0) ? [items indexOfObject:tabBar.selectedItem] : NSNotFound;
+    if (hideDiscover && selectedIdx == 2) {
+        selectedIdx = 0;
+        __weak UITabBarController *owner = WCDLegacyOwner(tabBar);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (WCDLegacyHideDiscover() && owner.selectedIndex == 2) owner.selectedIndex = 0;
+        });
+    } else if (hideDiscover && selectedIdx == 3) {
+        selectedIdx = 2;
+    }
     UIView *selPill = [glass viewWithTag:WCDTabSelectedPillTag];
     if (selectedIdx != NSNotFound && count > 0) {
         if (!selPill) {
@@ -1690,6 +1829,15 @@ static unsigned WCDInstallLowIOSGlassHooks(void) {
                                       (IMP)WCDHookTabBarSetSelectedItem, &WCDOriginalTabBarSetSelectedItem,
                                       @encode(void), 3, @encode(id));
     }
+    installed += WCDInstallMethod(NSClassFromString(@"MMTabBarItemView"), @selector(layoutSubviews),
+                     (IMP)WCDHookLegacyItemLayout, &WCDOriginalLegacyItemLayout,
+                     @encode(void), 2, NULL);
+    installed += WCDInstallMethod(NSClassFromString(@"MainTabBarViewController"), @selector(setSelectedIndex:),
+                     (IMP)WCDHookLegacySelectedIndex, &WCDOriginalLegacySelectedIndex,
+                     @encode(void), 3, @encode(NSUInteger));
+    installed += WCDInstallMethod(WCDTabBarClass, sel_registerName("selectIndex:"),
+                     (IMP)WCDHookLegacySelectIndex, &WCDOriginalLegacySelectIndex,
+                     @encode(void), 3, @encode(NSInteger));
 
     WCDBizGlassViewClass = NSClassFromString(@"BizLiquidGlassBGView");
     if (WCDBizGlassViewClass) {
@@ -1740,6 +1888,8 @@ static void WCDInstallAllHooks(void) {
     unsigned softEdgeCount = WCDInstallSoftEdgeHooks();
     unsigned glassCount = WCDInstallLowIOSGlassHooks();
     unsigned layoutCount = WCDInstallLayoutHooks();
+    WCDInstallNativeTabBarHooks();
+    WCDRegisterSettings();
     if (visualCount || softEdgeCount || glassCount || layoutCount) {
         NSLog(@"[WCDuoStyle] installed hooks: visual=%u softEdge=%u lowIOSGlass=%u layout=%u",
               visualCount, softEdgeCount, glassCount, layoutCount);
@@ -1760,6 +1910,7 @@ __attribute__((constructor)) static void WCDStart(void) {
         WCDInstallSoftEdgeHooks();
         WCDInstallLowIOSGlassHooks();
         WCDInstallLayoutHooks();
+        WCDInstallNativeTabBarHooks();
 
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         for (NSNotificationName name in @[UIApplicationDidFinishLaunchingNotification,
